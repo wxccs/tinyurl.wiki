@@ -218,7 +218,7 @@ curl -I http://localhost:8080/<short_code>
 
 ## Upgrade notes
 
-- **Database schema** is migrated automatically on startup (`AutoMigrate` for all five tables). Back up SQLite files or external databases before upgrading.
+- **Database schema** is migrated automatically on startup (`AutoMigrate` for all seven tables). Back up SQLite files or external databases before upgrading.
 - **SQLite** is a single file (default `data/tinyurl.db`). If you change `TU_DATABASE_PATH`, move the file or start with a fresh database.
 - **Changing `shorturl.length`** affects new codes and redirect validation: existing codes whose length differs from the configured length will be rejected by `GET /:code`. Keep the value stable after deployment.
 - **Multi-instance deployments** should use MySQL or PostgreSQL rather than SQLite, and assign distinct `shorturl.node_id` values (0–15) per instance.

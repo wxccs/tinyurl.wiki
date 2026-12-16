@@ -14,6 +14,28 @@ Please report suspected vulnerabilities privately to the maintainers (for exampl
 - **Generic login errors:** wrong username and wrong password both return `401 invalid username or password`; banned accounts return `403` only after credential verification.
 - **Username rules:** trimmed, lowercased, restricted to `[A-Za-z0-9_.-]{3,32}` to avoid confusing/ambiguous account identifiers.
 
+### Rate limiting and account lockout
+
+- **In-memory rate limiting** — a fixed-window limiter (`internal/ratelimit`) is applied per client IP (via Gin `ClientIP`) to sensitive endpoints:
+  - `POST /api/shorten` — `rate_limit.shorten_per_minute` (default 60/min, window 60 s)
+  - `POST /api/auth/login` and `GET /api/auth/keycloak/login` — `rate_limit.login_per_minute` (default 10/min)
+  - `POST /api/auth/register` — `rate_limit.register_per_minute` (default 10/min)
+  - password forgot/reset/change — `rate_limit.password_per_minute` (default 5/min)
+  - email verify/resend — `rate_limit.email_per_minute` (default 5/min)
+  - Exceeding a limit returns `429 Too Many Requests` with JSON `code: 8` and a `Retry-After` header. Limiter state is per process, so multi-instance deployments should combine it with shared/proxy throttling.
+  - **Client IP trust:** by default the server sets Gin trusted proxies to none, so `X-Forwarded-For` is not trusted. Behind a reverse proxy, configure `server.trusted_proxies` (for example `["127.0.0.1"]`) and make the proxy set/overwrite `X-Forwarded-For` with the real client address; otherwise all traffic is keyed to the proxy address or can be spoofed.
+- **Account lockout** — failed local logins are counted in `users.failed_login_attempts`; reaching `auth.max_login_attempts` (default 5) sets `users.locked_until = now + auth.lockout_duration_minutes` (default 15) and resets the counter. While locked, even a correct password returns `429` with `Retry-After`; after expiry, the next login attempt clears the lock state, and a successful login resets both fields. Lockout state is stored in the database so it is shared across instances. `tinyurl user unlock <username>` clears it manually; password reset and password change also clear it. Set `auth.max_login_attempts: 0` to disable lockout (rate limiting still applies). Note that lockout can be abused to deny access to a known username; the per-IP rate limit reduces this risk and administrators can unlock accounts.
+- **Error privacy** — unknown usernames still perform a dummy bcrypt comparison and produce the same `401 invalid username or password` response as a wrong password; unknown-email password reset returns the same generic `200` response.
+
+### Email verification and account recovery
+
+- **Email verification:** registration accepts an optional (or required, when `auth.require_email_verification=true`) `email`. Uniqueness is enforced in the application. Verification tokens are 32 random bytes; only their SHA-256 hash is stored in `email_verification_tokens` with a configurable TTL (`auth.email_verification_ttl_hours`, default 24 h). Resend replaces earlier tokens. When `auth.require_email_verification=true`, local login is blocked for accounts with an unverified non-empty email; legacy/local accounts without email (including CLI-created accounts) remain unaffected. Keycloak-authenticated users are governed by Keycloak.
+- **Token handling:** verification and password-reset tokens are high-entropy random values, sent only by email to the registered address, stored only as hashes, consumed atomically/single-use, and deleted on success or expiry by the cleanup worker. Tokens and passwords are never logged.
+- **Password reset:** `POST /api/auth/password/forgot` validates the email format and returns a generic `200` regardless of whether an account exists; if an active account matches, a reset token is stored (`auth.password_reset_ttl_minutes`, default 60 min) and a localized email is sent. `POST /api/auth/password/reset` verifies the token, validates the new password, updates the bcrypt hash, clears lockout state, deletes **all** sessions for the user, and removes all reset tokens. Banned accounts can still reset their password but remain banned from login. `tinyurl user passwd <username>` provides an administrator fallback for accounts without email or when SMTP is unavailable.
+- **SMTP configuration:** email delivery uses `smtp.*` settings with TLS 1.2+ for STARTTLS (default) or implicit TLS (`smtp.implicit_tls: true`, usually port 465). `smtp.password` is a secret; keep it in environment variables or a protected config file. When SMTP is not configured, endpoints that require email return `503 email service is not configured` and the UI hides email actions.
+- **Localized emails:** verification and reset messages are rendered in the account's stored preferred language (`users.language`, default `en`). The language is captured from the UI locale at registration (or normalized `Accept-Language` for API clients; Keycloak `locale` is used when provisioning), can be changed by the signed-in user through `PUT /api/auth/preferences` or the language selector, and supports all 31 UI locales. CLI-created users default to `en`.
+- **Self-service password change:** `POST /api/auth/password/change` requires a valid session and the current local password, validates the new password, updates the bcrypt hash, clears lockout state, deletes all sessions in a transaction, and issues a fresh session cookie. Keycloak-only accounts without a local password receive `400 account has no local password`; administrators can set one with `tinyurl user passwd` if linking/unlinking is needed.
+
 ## Sessions
 
 - **Opaque tokens:** 32 random bytes from `crypto/rand`, hex-encoded (64 characters).
@@ -59,7 +81,7 @@ Please report suspected vulnerabilities privately to the maintainers (for exampl
 |---|---|
 | Transport | Only expose HTTPS; terminate TLS at a trusted proxy and forward `X-Forwarded-Proto: https` (or terminate TLS in-app via a tunnel/proxy). |
 | Network | Bind the app to `127.0.0.1` behind a reverse proxy or to a private network; restrict database and Keycloak access to the app network. |
-| Rate limiting | Login, registration, shorten, and OIDC endpoints have no built-in throttling; add request rate limits at the reverse proxy/WAF. |
+| Rate limiting | Built-in per-IP limits cover shorten, login, registration, password, and email endpoints; keep reverse-proxy/WAF limits for broader abuse protection and configure `server.trusted_proxies` correctly. |
 | Input limits | Set request body size limits and timeouts in the proxy; the app sets a 10-second `ReadHeaderTimeout` but no body size limit. |
 | Session policy | Choose a session TTL that fits your risk (`auth.session_ttl_hours`); users must re-authenticate after rotation/expiry. |
 | Registration | Set `auth.allow_registration=false` for private deployments and create accounts with the CLI. |
@@ -70,10 +92,11 @@ Please report suspected vulnerabilities privately to the maintainers (for exampl
 
 ## Known limitations
 
-- No built-in rate limiting, account lockout, email verification, password reset, or self-service password change.
 - No built-in multi-factor authentication; use Keycloak (or an upstream proxy) when MFA is required.
-- No audit log of administrative actions (CLI changes are logged to process logs only).
+- No self-service email address change endpoint; contact an administrator or create a new account if an email must be changed.
+- No audit log of administrative or account-security events beyond process logs (failed logins, lockouts, password changes/resets, email verification, and rate-limit rejections are logged via Logrus without secrets).
 - No built-in HTTPS listener; use a reverse proxy for TLS termination.
+- Rate-limit counters are in-memory per instance; use shared proxy/WAF throttling or sticky routing when strict multi-instance limits are required. Account lockout state is database-backed and shared.
 - SQLite is intended for single-instance deployments; multi-instance setups must share MySQL/PostgreSQL.
 
 Next: **[Troubleshooting](Troubleshooting)**

@@ -70,6 +70,7 @@ All username arguments are trimmed and lowercased before lookup/creation. Comman
 Creates a local user account with a bcrypt password hash.
 
 - Validates the normalized username (3–32 chars: letters, digits, `_`, `.`, `-`) and password (8+ characters, ≤ 72 bytes).
+- Sets the created user's preferred language (`users.language`) to `en`.
 - If `--password` is omitted, the command prompts `Password: ` on stderr and reads one line from stdin:
 
 ```bash
@@ -123,6 +124,25 @@ Manually links a local account to a Keycloak subject (for example when provision
 user 'alice' linked to keycloak subject successfully
 ```
 
+### `tinyurl user passwd <username> [--password <password>]`
+
+Sets (or resets) a local password for an existing account, clears failed-login attempts and lockout state, and deletes all of the user's sessions in one transaction. Useful for password recovery without SMTP, accounts without an email address, or enabling local login/unlinking for a Keycloak-only account.
+
+- Password is validated with the same policy as registration (8+ characters, ≤ 72 bytes); when `--password` is omitted it is read from stdin.
+- Output:
+
+```text
+password for user 'alice' updated successfully
+```
+
+### `tinyurl user unlock <username>`
+
+Clears `failed_login_attempts` and `locked_until` for the account without changing its password. Output:
+
+```text
+user 'alice' unlocked successfully
+```
+
 ### `tinyurl user unlink <username>`
 
 Clears the Keycloak subject from the account.
@@ -144,7 +164,7 @@ Prints users ordered by ID, one per line, tab-separated:
 3	carol	active	keycloak:-
 ```
 
-Columns: `ID`, `username`, `active|banned`, `keycloak:linked|-`.
+Columns: `ID`, `username`, `active|banned|locked`, `keycloak:linked|-`. A user is reported as `locked` when `locked_until` is in the future (unless banned).
 
 ## Short URL management
 
@@ -222,6 +242,10 @@ tinyurl --config /etc/tinyurl/config.yaml user add alice --password 'S3curePass!
 # Ban a link and verify via HTTP
 tinyurl url ban KUh3Tgy
 curl -i http://localhost:8080/KUh3Tgy   # 403
+
+# Reset a password / unlock a locked account
+tinyurl user passwd alice --password 'NewS3curePass!'
+tinyurl user unlock alice
 
 # Move a link to another user, then clear ownership
 tinyurl url owner KU9MTuc alice

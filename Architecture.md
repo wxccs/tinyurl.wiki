@@ -22,22 +22,25 @@ TinyURL is an MVC-style Go web service built with **Gin + Cobra + Viper + Gorm +
 │   └── version.go                  # Version, GitCommit, BuildTime (injected with -ldflags)
 ├── app/
 │   ├── Controllers/
-│   │   ├── response.go             # Response envelope + response codes
+│   │   ├── response.go             # Response envelope + response codes (incl. rate limit)
 │   │   ├── UrlController/
 │   │   │   ├── url_controller.go   # Shorten, Redirect, expiry parsing, URL validation
 │   │   │   └── url_manage.go       # List, Update
 │   │   ├── AuthController/
-│   │   │   ├── auth_controller.go  # Register, Login, Logout, Me, session creation
+│   │   │   ├── auth_controller.go  # Register, Login (lockout/email rules), Logout, Me, session creation
+│   │   │   ├── account_controller.go # Email verify/resend, password forgot/reset/change, preferences
 │   │   │   └── keycloak_controller.go # OIDC login/callback/link/pending/bind/unlink
 │   │   └── PageController/
 │   │       └── page_controller.go  # ServeIndex, GetPublicConfig, static FS holder
 │   ├── Models/
 │   │   ├── url.go                  # Urls table + IsExpired
-│   │   ├── user.go                 # Users table + computed flags
+│   │   ├── user.go                 # Users table (email, language, lockout fields) + computed flags
 │   │   ├── session.go              # Sessions table
-│   │   └── oidc.go                 # OIDCState + PendingKeycloakLink tables
+│   │   ├── oidc.go                 # OIDCState + PendingKeycloakLink tables
+│   │   └── account.go              # EmailVerificationToken + PasswordResetToken tables
 │   ├── Middlewares/
 │   │   ├── auth.go                 # OptionalAuth, RequireAuth, GetCurrentUser
+│   │   ├── ratelimit.go            # Per-IP fixed-window rate limiting (429 + Retry-After)
 │   │   └── cors.go                 # Permissive CORS headers
 │   └── Routes/
 │       ├── routes.go               # Route registration in Setup()
@@ -48,8 +51,19 @@ TinyURL is an MVC-style Go web service built with **Gin + Cobra + Viper + Gorm +
 │   ├── shortid/generator.go        # 64-bit node|timestamp|random base62 generator
 │   ├── auth/
 │   │   ├── auth.go                 # Username/password validation, bcrypt, tokens, cookies
+│   │   ├── email.go                # Email normalization/validation
+│   │   ├── lockout.go              # Failed-login counter, lock/unlock helpers
 │   │   ├── link.go                 # Keycloak link/unlink account rules
-│   │   └── auth_test.go
+│   │   └── *_test.go
+│   ├── i18n/
+│   │   ├── i18n.go                 # Supported locales, Accept-Language parsing, email templates
+│   │   └── i18n_test.go
+│   ├── mailer/
+│   │   ├── mailer.go               # SMTP sender (STARTTLS/implicit TLS), message builder
+│   │   └── mailer_test.go
+│   ├── ratelimit/
+│   │   ├── limiter.go              # In-memory fixed-window limiter
+│   │   └── limiter_test.go
 │   ├── oidc/
 │   │   ├── oidc.go                 # Discovery, authorization URL, code exchange, userinfo
 │   │   └── oidc_test.go
@@ -76,10 +90,11 @@ TinyURL is an MVC-style Go web service built with **Gin + Cobra + Viper + Gorm +
    - loads `config.Load()` (unmarshal + validation/normalization) into `global.Config`;
    - opens the database with `database.Init(&cfg.Database)` and runs AutoMigrate into `global.DB`;
    - creates the short ID generator `shortid.NewGenerator(node_id, length)` in `global.Generator`;
+   - initializes the SMTP mailer in `global.Mailer` when `smtp.host` and `smtp.from` are configured (logs a warning if email verification is required without SMTP);
    - logs auth configuration summary;
    - starts the cleanup worker goroutine (`cleanup.Start`) with a cancellable context;
    - switches Gin to release mode when log level < 5 (debug/trace keeps Gin debug mode);
-   - builds a `gin.New()` engine with `gin.Logger()` and `gin.Recovery()`;
+   - builds a `gin.New()` engine, configures `SetTrustedProxies` from `server.trusted_proxies` (empty disables forwarded-header trust), and attaches `gin.Logger()` and `gin.Recovery()`;
    - registers routes via `Routes.Setup(r, global.StaticFS)`;
    - starts `http.Server{Addr: host:port, Handler: r, ReadHeaderTimeout: 10s}`;
    - waits for `SIGINT`/`SIGTERM`, then shuts down HTTP with a 5-second timeout, cancels and waits for the cleanup worker, and closes the SQL database.
@@ -112,14 +127,20 @@ Version variables `Version`, `GitCommit`, `BuildTime` are populated at link time
    - `GET /assets/*` → `r.StaticFS("/assets", http.FS(assetsFS))`;
    - every non-directory file in the root of `web/dist/` is served at `/<filename>` with a MIME type derived from its extension. These routes are registered **before** `/:code` so files such as `favicon.svg` or `miit_logo.svg` take priority over short codes;
    - `NoRoute` returns plain-text `404 not found`.
-5. `/api` group with `OptionalAuth`:
-   - `POST /api/shorten` → `UrlController.Shorten`
+5. `/api` group with `OptionalAuth` (a per-process `ratelimit.Limiter` is created when `rate_limit.enabled` is true):
+   - `POST /api/shorten` (shorten limiter) → `UrlController.Shorten`
    - `GET /api/config` → `PageController.GetPublicConfig`
-   - `POST /api/auth/register` → `AuthController.Register`
-   - `POST /api/auth/login` → `AuthController.Login`
+   - `POST /api/auth/register` (register limiter) → `AuthController.Register`
+   - `POST /api/auth/login` (login limiter) → `AuthController.Login`
    - `POST /api/auth/logout` → `AuthController.Logout`
    - `GET /api/auth/me` (RequireAuth) → `AuthController.Me`
-   - `GET /api/auth/keycloak/login` → `AuthController.KeycloakLogin`
+   - `POST /api/auth/email/verify` (email limiter) → `AuthController.VerifyEmail`
+   - `POST /api/auth/email/resend` (email limiter) → `AuthController.ResendVerification`
+   - `POST /api/auth/password/forgot` (password limiter) → `AuthController.ForgotPassword`
+   - `POST /api/auth/password/reset` (password limiter) → `AuthController.ResetPassword`
+   - `POST /api/auth/password/change` (password limiter + RequireAuth) → `AuthController.ChangePassword`
+   - `PUT /api/auth/preferences` (RequireAuth) → `AuthController.UpdatePreferences`
+   - `GET /api/auth/keycloak/login` (login limiter) → `AuthController.KeycloakLogin`
    - `GET /api/auth/keycloak/callback` → `AuthController.KeycloakCallback`
    - `GET /api/auth/keycloak/link` (RequireAuth) → `AuthController.KeycloakLink`
    - `GET /api/auth/keycloak/pending` → `AuthController.KeycloakPending`
@@ -134,11 +155,12 @@ Version variables `Version`, `GitCommit`, `BuildTime` are populated at link time
 - **`CORS`** — allows all origins (`*`), methods `GET, POST, PUT, DELETE, OPTIONS`, and header `Content-Type`. Returns `204` for preflight `OPTIONS`. No credentials header.
 - **`OptionalAuth`** — reads `tinyurl_session` cookie; if present, hashes it and loads `sessions` + `users`. Expired sessions are deleted; banned users' sessions are deleted and treated as anonymous. On success stores `*Models.User` in the Gin context under `currentUser`.
 - **`RequireAuth`** — checks `GetCurrentUser(c)`; if nil, responds `401` with the JSON envelope and aborts.
+- **`RateLimit(limiter, scope, limit)`** — keys the limiter by `scope + ":" + c.ClientIP()`; on rejection sets `Retry-After` and responds `429` with `code: 8`, aborting the request. No-ops when the limiter is nil or limit ≤ 0.
 - **`GetCurrentUser`** — typed accessor for the context value.
 
 ## Controllers and response envelope
 
-`app/Controllers/response.go` defines:
+`app/Controllers/response.go` defines response codes `0`–`8` (`8 = RESPONSE_TOO_MANY_REQUESTS`) and:
 
 ```go
 type Response struct {
@@ -148,7 +170,7 @@ type Response struct {
 }
 ```
 
-`NewResponse(code, msg, data).ResponseJson(httpStatus, c)` writes JSON responses. Response codes are `0` OK, `1` NOT_FOUND, `2` UNSUPPORT, `3` PARAMETERS_ERROR, `4` DATABASE_ERROR, `5` BACKEND_ERROR, `6` UNAUTHORIZED, `7` FORBIDDEN. See **[API Reference](API-Reference)** for endpoint specifics.
+`NewResponse(code, msg, data).ResponseJson(httpStatus, c)` writes JSON responses. Response codes are `0` OK, `1` NOT_FOUND, `2` UNSUPPORT, `3` PARAMETERS_ERROR, `4` DATABASE_ERROR, `5` BACKEND_ERROR, `6` UNAUTHORIZED, `7` FORBIDDEN, `8` TOO_MANY_REQUESTS. See **[API Reference](API-Reference)** for endpoint specifics.
 
 ### URL shortening flow
 
@@ -195,12 +217,14 @@ The value is reduced modulo `62^length`, where length is at least 7, and base62-
 | Table | Key fields | Notes |
 |---|---|---|
 | `urls` | `id`, `short_code` (unique, ≤20), `original_url` (≤2048), `user_id` (nullable, indexed), `expires_at` (nullable, indexed), `banned`, timestamps | Anonymous links have `user_id = NULL`; `IsExpired(now)` checks `expires_at != nil && !expires_at.After(now)` |
-| `users` | `id`, `username` (unique, ≤64), `password_hash` (default `''`), `keycloak_subject` (nullable, unique, ≤255), `banned`, timestamps | `keycloak_linked` and `has_password` are computed in `SyncComputed()`/`AfterFind` and serialized as JSON |
+| `users` | `id`, `username` (unique, ≤64), `password_hash` (default `''`), `email` (indexed, ≤255), `email_verified`, `language` (default `'en'`), `keycloak_subject` (nullable, unique, ≤255), `failed_login_attempts`, `locked_until` (nullable, indexed), `banned`, timestamps | `keycloak_linked` and `has_password` are computed; lockout/attempt fields are JSON-hidden |
 | `sessions` | `id`, `token_hash` (unique, ≤64), `user_id` (indexed), `expires_at` (indexed), `created_at` | Stores only SHA-256 of the cookie token |
 | `oidc_states` | `id`, `state_hash` (unique, ≤64), `user_id` (nullable, indexed), `expires_at` (indexed), `created_at` | Single-use OIDC state; `user_id` set for account linking |
 | `pending_keycloak_links` | `id`, `token_hash` (unique, ≤64), `keycloak_subject`, `username`, `expires_at` (indexed), `created_at` | Pending same-name bind confirmation (10 min) |
+| `email_verification_tokens` | `id`, `token_hash` (unique, ≤64), `user_id` (indexed), `email`, `expires_at` (indexed), `created_at` | Single-use email verification token (default TTL 24 h) |
+| `password_reset_tokens` | `id`, `token_hash` (unique, ≤64), `user_id` (indexed), `expires_at` (indexed), `created_at` | Single-use password reset token (default TTL 60 min) |
 
-GORM `AutoMigrate` creates all five tables on startup. There are no SQL-level foreign key constraints defined on the Go models; relationships are maintained by application logic. Admin operations (`user ban`, `url owner`, etc.) and runtime middlewares rely on IDs in these tables.
+GORM `AutoMigrate` creates all seven tables on startup. There are no SQL-level foreign key constraints defined on the Go models; relationships are maintained by application logic. Admin operations (`user ban`, `url owner`, etc.) and runtime middlewares rely on IDs in these tables.
 
 ## Cleanup worker
 
@@ -208,11 +232,14 @@ GORM `AutoMigrate` creates all five tables on startup. There are no SQL-level fo
 
 - `CleanupExpiredURLs(db, now)` — deletes links with `expires_at IS NOT NULL AND expires_at <= now`.
 - `CleanupExpiredSessions(db, now)` — deletes sessions with `expires_at <= now`.
+- On-access cleanup also occurs for verification/reset tokens when consumed or inspected; expired sessions are deleted by `OptionalAuth`.
 - `CleanupExpiredOIDCStates(db, now)` — deletes expired OIDC states.
 - `CleanupExpiredPendingKeycloakLinks(db, now)` — deletes expired pending bind records.
+- `CleanupExpiredEmailVerificationTokens(db, now)` — deletes expired email verification tokens.
+- `CleanupExpiredPasswordResetTokens(db, now)` — deletes expired password reset tokens.
 - `Start(ctx, db, interval)` — runs one cleanup pass immediately, then on an hourly ticker until the context is cancelled (graceful shutdown cancels it and waits).
 
-On-access cleanup also occurs: `Redirect` deletes expired links before returning `410`; `OptionalAuth` deletes expired sessions; expired pending links are deleted when checked; expired OIDC states fail consumption.
+On-access cleanup also occurs: `Redirect` deletes expired links before returning `410`; `OptionalAuth` deletes expired sessions; expired pending links are deleted when checked; expired OIDC states fail consumption; expired verification/reset tokens return `400` and are removed by the hourly worker.
 
 ## Logging conventions
 

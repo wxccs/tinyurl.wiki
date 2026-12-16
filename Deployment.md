@@ -12,7 +12,7 @@ TinyURL is a single static binary. A deployment consists of the binary (or Docke
 | Single node | MySQL / PostgreSQL | 1 | Recommended for larger traffic and backups |
 | High availability | MySQL / PostgreSQL | 2+ | Assign distinct `shorturl.node_id` per instance; share DB and Keycloak config |
 
-Sessions, links, OIDC states, and pending links are all stored in the database, so instances do not need sticky sessions when sharing MySQL/PostgreSQL.
+Sessions, links, OIDC states, pending links, email verification tokens, password reset tokens, and account lockout state are all stored in the database, so instances do not need sticky sessions when sharing MySQL/PostgreSQL. Built-in per-IP rate-limit counters are in-memory per instance; add shared limits at the reverse proxy/WAF if you need a single global budget.
 
 ## Single-node SQLite
 
@@ -119,10 +119,12 @@ The DSN uses `sslmode=disable`. If your PostgreSQL requires TLS, terminate/forwa
 On every startup `AutoMigrate` creates/updates:
 
 - `urls`
-- `users`
+- `users` (including `email`, `email_verified`, `language`, `failed_login_attempts`, `locked_until`)
 - `sessions`
 - `oidc_states`
 - `pending_keycloak_links`
+- `email_verification_tokens`
+- `password_reset_tokens`
 
 Back up the database before upgrading, especially for major versions. GORM AutoMigrate adds missing columns/indexes; it does not roll back removed columns.
 
@@ -133,6 +135,8 @@ Terminate TLS at a reverse proxy and forward both the original host and protocol
 - build `short_url` values with the correct external scheme/host;
 - set `Secure` on session and OIDC cookies;
 - derive the Keycloak callback URL when `auth.keycloak.redirect_url` is empty.
+
+> **Rate limiting behind a proxy:** TinyURL's built-in rate limiter uses the client IP from Gin. By default, forwarded headers are not trusted. Add your proxy addresses to `server.trusted_proxies` in `config.yaml` (for example `trusted_proxies: ["127.0.0.1"]`) and ensure the proxy sets/overwrites `X-Forwarded-For` with the real client address (Nginx `$proxy_add_x_forwarded_for` appends it, `$remote_addr` replaces it). If you use a CDN in front of Nginx, configure Nginx's real-IP module so the rightmost untrusted address is the client.
 
 ### Nginx
 
@@ -168,7 +172,7 @@ short.example.com {
 }
 ```
 
-Caddy automatically sets `Host` and `X-Forwarded-Proto`. For Nginx or other proxies, forwarding `X-Forwarded-Proto` (first value is parsed) is essential for `Secure` cookies.
+Caddy automatically sets `Host` and `X-Forwarded-Proto`. For Nginx or other proxies, forwarding `X-Forwarded-Proto` (first value is parsed) is essential for `Secure` cookies. If TinyURL runs with `server.trusted_proxies` configured for rate limiting, verify that `c.ClientIP()` sees the real client address in logs/rate-limit behavior.
 
 > The Go HTTP server has a 10-second `ReadHeaderTimeout` and no body-size limit or timeout beyond that. If exposed directly to untrusted clients, add request limits/timeouts at the proxy or firewall; limiting login/register/shorten request rates at the proxy is also recommended.
 
@@ -263,11 +267,50 @@ export TU_AUTH_KEYCLOAK_CLIENT_SECRET='keycloak-secret'
 
 Remember that `--log-level`/`--log-file` are CLI flags, and the server defaults to warning-level logs (`3`). Use `--log-level 4` for info logs.
 
+## SMTP and account email
+
+Email verification and password reset require SMTP configuration:
+
+```yaml
+server:
+  public_url: https://short.example.com
+
+smtp:
+  host: smtp.example.com
+  port: 587
+  username: no-reply@example.com
+  password: replace-with-smtp-password
+  from: "TinyURL <no-reply@example.com>"
+  implicit_tls: false    # true for implicit TLS, usually port 465
+
+auth:
+  require_email_verification: false
+  email_verification_ttl_hours: 24
+  password_reset_ttl_minutes: 60
+  max_login_attempts: 5
+  lockout_duration_minutes: 15
+
+rate_limit:
+  enabled: true
+  window_seconds: 60
+  shorten_per_minute: 60
+  login_per_minute: 10
+  register_per_minute: 10
+  password_per_minute: 5
+  email_per_minute: 5
+```
+
+- Set `server.public_url` when behind a proxy or when the external host/scheme cannot be derived reliably from the request, so email links point at the correct origin.
+- Keep `smtp.password` in environment variables (`TU_SMTP_PASSWORD`) or a protected `config.yaml`. Never commit it.
+- Without SMTP configured (`smtp.host` or `smtp.from` empty), email actions are hidden in the UI and endpoints return `503 email service is not configured`. If `require_email_verification=true` without SMTP, startup logs a warning and registration with an email cannot complete; configure SMTP first.
+- Account lockout state is shared through the database; clear a locked account with `tinyurl user unlock <username>` (or reset its password with `tinyurl user passwd <username>`).
+- Built-in rate limiting is per instance and keyed by client IP; configure `server.trusted_proxies` (YAML list) behind a reverse proxy, and keep proxy/WAF throttling for multi-instance or stronger abuse protection. Email templates are rendered in each user's preferred language, so no extra localization deployment step is needed.
+
 ## Logging and monitoring
 
 - **Liveness/readiness probe:** `GET /api/config` returns `200` JSON when the server is up (it does not query the database, so it is a liveness probe; check the database separately in orchestration).
 - **Logs:** stdout plus optional `--log-file`. Gin request logs (`gin.Logger()`) and Logrus structured entries with a `func` field are emitted. Adjust verbosity with `--log-level` (`4` info, `5` debug, `6` trace).
-- **Cleanup worker:** runs once at startup and hourly thereafter; logs counts for expired links, sessions, OIDC states, and pending Keycloak links when > 0.
+- **Cleanup worker:** runs once at startup and hourly thereafter; logs counts for expired links, sessions, OIDC states, pending Keycloak links, email verification tokens, and password reset tokens when > 0. Security events such as failed logins, lockouts, rate-limit rejections, password changes/resets, email verification, and email sends are logged without secrets.
 - **Disk:** watch SQLite volume size for link/session growth; the cleanup worker deletes expired rows.
 
 ## CI/CD and releases
@@ -290,7 +333,7 @@ git push origin v0.1.0
 ## Upgrade checklist
 
 1. Back up the database.
-2. Review release notes and any configuration changes.
+2. Review release notes and any configuration changes (the upgrade adds `users.email`, `users.email_verified`, `users.language`, `users.failed_login_attempts`, `users.locked_until` and the `email_verification_tokens`/`password_reset_tokens` tables via AutoMigrate; existing users default to language `en` and no email).
 3. Pull/download the new binary or image.
 4. For SQLite, stop the old process gracefully before swapping binaries; migrations run on startup.
 5. For external databases, migration runs automatically on first start of the new version.

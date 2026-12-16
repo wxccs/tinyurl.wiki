@@ -13,8 +13,11 @@ A self-hosted URL shortener built with **Go** and **Vue 3**. It compiles into a 
 - **Short links** — configurable base62 short codes (minimum 7 characters, default 7) with a 64-bit node/timestamp/random generator and collision retries.
 - **Expiration** — optional per-link expiration via `expires_in` seconds or an RFC3339 `expires_at`; expired links return `410 Gone` and are deleted on access, plus an hourly cleanup worker.
 - **Accounts & sessions** — optional local accounts with bcrypt password hashing, HttpOnly session cookies, self-registration toggle, login-required shortening mode, and account banning.
+- **Built-in abuse protection** — per-IP fixed-window rate limiting on shorten/login/register/password/email endpoints and database-backed login lockout with configurable thresholds, durations, and admin unlock.
+- **Email verification & account recovery** — SMTP-delivered, localized verification and password-reset emails with single-use hashed tokens, plus self-service password change that rotates sessions.
+- **Language preferences** — web registration captures the user's UI language (and all 31 UI locales), users can change it in the language selector, and verification/reset emails are rendered in that preferred language; CLI-created users default to English.
 - **Keycloak OIDC** — Authorization Code flow with discovery, state protection, automatic user provisioning, same-name password confirmation, and manual link/unlink for local accounts.
-- **Link management** — signed-in owners can list their links and edit the target URL or expiration.
+- **Link management** — signed-in owners can list/search their links (search by short code or URL), see short codes linking to the full short URL, and edit the target URL or expiration.
 - **CLI administration** — manage users (`add`, `ban`, `unban`, `link`, `unlink`, `list`) and links (`ban`, `unban`, `owner`, `delete`).
 - **Three databases** — SQLite (pure-Go, no CGO), MySQL, and PostgreSQL, auto-migrated on startup.
 - **31-language web UI** — Vue 3 + Element Plus + vue-i18n, embedded in the binary via `//go:embed web/dist`.
@@ -68,7 +71,8 @@ See **[Installation](Installation)** for all build and deployment options.
 2. `CORS` and `OptionalAuth` middlewares run; protected routes additionally require a valid session.
 3. Controllers validate input, apply expiration and authentication policy, generate short codes through `internal/shortid`, and persist through GORM.
 4. `GET /:code` redirects with `302 Found`, or responds with `410` (expired and deleted), `403` (banned link or banned owner), `404` (missing), or `400` (invalid format).
-5. An hourly cleanup worker removes expired links, sessions, OIDC states, and pending Keycloak links.
+5. Sensitive endpoints are rate limited per IP (`429` + `Retry-After`) and local logins lock out after repeated failures; email verification and password reset use single-use hashed tokens delivered over SMTP in the user's preferred language.
+6. An hourly cleanup worker removes expired links, sessions, OIDC states, pending Keycloak links, email verification tokens, and password reset tokens.
 
 ## Documentation
 
@@ -97,7 +101,8 @@ See **[Installation](Installation)** for all build and deployment options.
 | ORM / database | Gorm with SQLite (pure-Go), MySQL, PostgreSQL |
 | Logging | Logrus, with a `func` field on every log entry |
 | Frontend | Vue 3, Element Plus, vue-i18n (31 locales), Vite |
-| Auth | Local bcrypt + opaque session tokens; Keycloak OIDC Authorization Code flow |
+| Auth | Local bcrypt + opaque session tokens, login lockout, email verification & reset tokens, self-service password change; Keycloak OIDC Authorization Code flow |
+| Email / i18n | Go standard library `net/smtp` (STARTTLS / implicit TLS); built-in email templates for all 31 locales |
 
 ## License
 

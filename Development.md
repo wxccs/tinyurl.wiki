@@ -61,8 +61,12 @@ Vite config highlights:
 |---|---|
 | `src/views/Home.vue` | Loads `/api/config` and `/api/auth/me`, handles Keycloak bind query, composes nav and dialogs |
 | `src/components/UrlForm.vue` | URL input, expiration picker, shorten request, result and copy button |
-| `src/components/AuthDialog.vue` | Login/register tabs plus optional Keycloak login button |
-| `src/components/MyLinksDialog.vue` | User link table and edit dialog |
+| `src/components/AuthDialog.vue` | Login/register tabs (email + language at registration), forgot/resend links, optional Keycloak login button |
+| `src/components/ForgotPasswordDialog.vue` | Request password reset email |
+| `src/components/ResetPasswordDialog.vue` | Choose new password from reset link token |
+| `src/components/ChangePasswordDialog.vue` | Signed-in self-service password change |
+| `src/components/ResendVerificationDialog.vue` | Resend verification email by address |
+| `src/components/MyLinksDialog.vue` | User link table (short code links + search filter) and edit dialog |
 | `src/components/KeycloakBindDialog.vue` | Same-name binding password confirmation |
 | `src/components/LanguageSelector.vue` | Locale dropdown backed by vue-i18n |
 | `src/components/AppFooter.vue` | MIIT/MPS filing footer from `/api/config` |
@@ -75,7 +79,10 @@ Vite config highlights:
 1. Add a JSON file at `web/src/i18n/locales/<code>.json` matching `en.json` keys.
 2. Add the code and display name to `SUPPORTED_LOCALES` in `web/src/i18n/index.js`.
 3. If the language is right-to-left, add it to `RTL_LOCALE_CODES`.
-4. Rebuild the frontend (`npm run build`).
+4. Add the same codes to `supportedLanguageOrder` and an email template entry (`verifySubject`/`verifyBody`/`resetSubject`/`resetBody` with `%s`, `%s`, `%d` placeholders) in `internal/i18n/i18n.go`; the i18n test asserts every supported language has templates.
+5. Rebuild the frontend (`npm run build`).
+
+Missing UI translation keys fall back to English; newer email/security keys are currently provided in `en.json` and `zh.json`.
 
 ## Backend development
 
@@ -110,9 +117,12 @@ Current test packages:
 |---|---|---|
 | `app/Routes` | `routes_test.go` | End-to-end HTTP behavior with a real Gin engine, in-memory SQLite, cookie jar, and httptest server: shortening, redirects, auth, Keycloak-related flows, URL management, bans, config |
 | `cmd` | `url_test.go` | `updateURLOwner` ownership changes/clearing and not-found errors |
-| `internal/auth` | `auth_test.go` | Username/password validation, password hashing/checking, token generation and hashing |
+| `internal/auth` | `auth_test.go`, `email_test.go`, `lockout_test.go` | Username/password validation, password hashing/checking, token generation/hashing, email validation, failed-login lockout helpers |
+| `internal/i18n` | `i18n_test.go` | Locale normalization/Accept-Language parsing and email template coverage for all 31 locales |
+| `internal/mailer` | `mailer_test.go` | SMTP config detection, header-injection sanitization, message format, and SMTP send against a fake SMTP server |
+| `internal/ratelimit` | `limiter_test.go` | Fixed-window allow/deny, reset, retry-after, key independence, sweep |
 | `internal/oidc` | `oidc_test.go` | Discovery validation, authorization URL building, code exchange, userinfo against httptest providers |
-| `internal/cleanup` | `cleanup_test.go` | Expired URL/session/OIDC state/pending link deletion |
+| `internal/cleanup` | `cleanup_test.go` | Expired URL/session/OIDC state/pending link/email-token/reset-token deletion |
 
 Test conventions:
 
@@ -120,7 +130,9 @@ Test conventions:
 - Use unique in-memory SQLite DSNs (`file:<name>_test_<n>?mode=memory&cache=shared`) with an atomic counter to isolate parallel packages/tests, and close the SQL DB in `t.Cleanup`.
 - Use `httptest` + cookie jars for HTTP tests; configure `CheckRedirect` to return `http.ErrUseLastResponse` when asserting `302` redirects.
 - Use `global.Log` initialized to discard output in tests.
-- Tests reset `global.DB`, `global.Config`, and `global.Generator` through `newTestEnv` style helpers.
+- Tests reset `global.DB`, `global.Config`, `global.Generator`, and `global.Mailer` through `newTestEnv`; inject a fake `mailer.Sender` to capture verification/reset emails and extract tokens from message bodies.
+- Account security integration tests live in `app/Routes/account_security_test.go` and cover rate limiting, lockout, password change/reset, email verification/resend, language preferences/localized emails, and no-SMTP behavior.
+- Use `gofmt` on all Go files and rebuild `web/dist` (`cd web && npm run build`) before running/building the embedded binary.
 
 ### Configuration in tests and local runs
 
@@ -145,7 +157,7 @@ Remember `web/dist` must exist before compiling the root package because of `//g
 
 ### Logging
 
-Every log statement uses `global.Log` and includes a `func` field formatted as `<package path>.<function name>`:
+Every log statement uses `global.Log` and includes a `func` field formatted as `<package path>.<function name>`. Security-sensitive paths log events (failed logins, lockouts, rate-limit rejections, password changes/resets, email verification/sending) without passwords, tokens, client secrets, or SMTP credentials:
 
 ```go
 global.Log.WithField("func", "app.Controllers.UrlController.Shorten").Info("short url created")
@@ -194,5 +206,7 @@ Project documentation should stay in sync with code:
 - **API changes** → update `API-Reference.md` and `Authentication.md`.
 - **CLI changes** → update `CLI-Reference.md`.
 - **Schema/architecture changes** → update `Architecture.md` and diagrams.
+- **UI changes** → refresh screenshots in `Web-Interface.md` and document new dialogs/controls.
+- **Security controls** → update `Security.md` (including the Known limitations section).
 
 Next: **[Security](Security)**

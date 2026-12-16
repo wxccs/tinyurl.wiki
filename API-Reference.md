@@ -29,7 +29,8 @@ Every JSON endpoint returns:
 | `4` | `RESPONSE_DATABASE_ERROR` | Database error |
 | `5` | `RESPONSE_BACKEND_ERROR` | Backend / generator / external error |
 | `6` | `RESPONSE_UNAUTHORIZED` | Authentication required or invalid credentials |
-| `7` | `RESPONSE_FORBIDDEN` | Registration disabled, banned account/link, conflict |
+| `7` | `RESPONSE_FORBIDDEN` | Registration disabled, banned account/link, unverified email required, conflict |
+| `8` | `RESPONSE_TOO_MANY_REQUESTS` | Rate limit exceeded or account temporarily locked |
 
 > Clients should check **both** the HTTP status code and `code`. Redirect errors such as `410` and `403` use JSON bodies with codes `1` and `7` respectively, and handler-level validation errors use HTTP `400` with code `3`.
 
@@ -44,6 +45,30 @@ Access-Control-Allow-Headers: Content-Type
 ```
 
 `OPTIONS` requests return `204 No Content`. No `Access-Control-Allow-Credentials` header is sent, so cross-origin cookie-authenticated requests are not supported; the bundled frontend uses same-origin requests.
+
+## Rate limiting
+
+Sensitive endpoints are protected by an in-memory per-IP fixed-window limiter (default 60-second window):
+
+| Endpoint(s) | Config key | Default limit |
+|---|---|---:|
+| `POST /api/shorten` | `rate_limit.shorten_per_minute` | 60/min |
+| `POST /api/auth/login`, `GET /api/auth/keycloak/login` | `rate_limit.login_per_minute` | 10/min |
+| `POST /api/auth/register` | `rate_limit.register_per_minute` | 10/min |
+| `POST /api/auth/password/forgot`, `/reset`, `/change` | `rate_limit.password_per_minute` | 5/min |
+| `POST /api/auth/email/verify`, `/resend` | `rate_limit.email_per_minute` | 5/min |
+
+When a limit is exceeded (or a local account is temporarily locked), the server returns:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 42
+Content-Type: application/json; charset=utf-8
+
+{"code":8,"msg":"too many requests, please try again later","data":null}
+```
+
+Failed local logins return `401` until `auth.max_login_attempts` is reached; the threshold attempt and subsequent attempts while locked return `429` with `Retry-After` and the same `code: 8` envelope. Counters are per process; see **[Security](Security)** for `server.trusted_proxies` guidance.
 
 ## Sessions and cookies
 
@@ -63,6 +88,9 @@ User objects returned by auth endpoints contain:
 {
   "id": 1,
   "username": "demo",
+  "email": "demo@example.com",
+  "email_verified": false,
+  "language": "en",
   "banned": false,
   "created_at": "2026-12-16T04:51:10.998464641Z",
   "updated_at": "2026-12-16T04:51:10.998464641Z",
@@ -71,7 +99,7 @@ User objects returned by auth endpoints contain:
 }
 ```
 
-`password_hash` and `keycloak_subject` are never serialized. `keycloak_linked` and `has_password` are computed from those fields.
+`password_hash`, `keycloak_subject`, `failed_login_attempts`, and `locked_until` are never serialized. `keycloak_linked` and `has_password` are computed from those fields. `language` is the preferred UI/email locale (one of the 31 supported codes, default `en`).
 
 ---
 
@@ -79,7 +107,7 @@ User objects returned by auth endpoints contain:
 
 ### `GET /api/config`
 
-No authentication required. Returns settings used by the frontend and footer.
+No authentication required. Returns settings used by the frontend and footer. `email_enabled` is true when SMTP host and sender are configured; the UI uses it to show email actions.
 
 ```bash
 curl http://localhost:8080/api/config
@@ -94,6 +122,8 @@ curl http://localhost:8080/api/config
     "beian": { "miit": "", "mps": "" },
     "require_login": false,
     "allow_registration": true,
+    "require_email_verification": false,
+    "email_enabled": false,
     "keycloak_enabled": false
   }
 }
@@ -160,6 +190,7 @@ curl -X POST http://localhost:8080/api/shorten \
 | `400` | `3` | `invalid expires_at, must be RFC3339` / `expires_at must be in the future` |
 | `400` | `3` | `expiration exceeds maximum allowed duration of N hours` |
 | `401` | `6` | `login required` (when login is required for shortening) |
+| `429` | `8` | Rate limit exceeded (`Retry-After` header set) |
 | `500` | `4` / `5` | Database error or failure to generate a unique code |
 
 ---
@@ -193,33 +224,44 @@ Location: https://example.com/very/long/url
 
 ### `POST /api/auth/register`
 
-Register a local account and immediately create a session.
+Register a local account. A session is created immediately unless `auth.require_email_verification` is enabled and the email is pending verification.
 
 **Request**
 
 ```json
-{ "username": "demo", "password": "demo12345" }
+{
+  "username": "demo",
+  "password": "demo12345",
+  "email": "demo@example.com",
+  "language": "zh"
+}
 ```
 
 Rules:
 
 - Disabled when `auth.allow_registration` is `false` → `403` (`registration is disabled`).
+- Rate limited (register scope, default 10/min per IP).
 - Username is trimmed and lowercased; must match `^[A-Za-z0-9_.-]{3,32}$`.
 - Password must be at least 8 Unicode characters and at most 72 bytes (bcrypt limit).
 - Passwords are hashed with bcrypt (default cost).
-- Duplicate usernames return `400` (`username already exists`).
+- `email` is optional normally; it becomes required when `auth.require_email_verification` is `true`. Emails are trimmed/lowercased, format-validated, and unique across accounts.
+- When an email is supplied, SMTP must be configured (`503 email service is not configured` otherwise); a verification token is stored and a localized verification email is sent. If `auth.require_email_verification=true`, the response is returned **without** a session cookie until the email is verified.
+- `language` stores the preferred language (one of the 31 supported locale codes). If omitted, it is resolved from the `Accept-Language` header, falling back to `en`. The registration email uses this language.
+- Duplicate usernames or emails return `400` (`username already exists` / `email already exists`).
 
 **Response — `200 OK`**
 
-Returns the user object and sets the `tinyurl_session` cookie.
+Returns the user object (including `email_verified` and `language`). When a session is created, the `tinyurl_session` cookie is set.
 
 ```json
 {
   "code": 0,
   "msg": "success",
-  "data": { "id": 1, "username": "demo", "banned": false, "keycloak_linked": false, "has_password": true, "...": "..." }
+  "data": { "id": 1, "username": "demo", "email": "demo@example.com", "email_verified": false, "language": "zh", "banned": false, "keycloak_linked": false, "has_password": true }
 }
 ```
+
+When `auth.require_email_verification=true`, registration returns `200` without setting a session cookie; the client should prompt the user to check email and verify before signing in.
 
 ### `POST /api/auth/login`
 
@@ -230,9 +272,10 @@ curl -i -c cookies.txt http://localhost:8080/api/auth/login \
 ```
 
 - `400` code `3` — invalid body (`username and password are required`).
-- `401` code `6` — `invalid username or password` (also used for non-existent users; the server performs a dummy bcrypt comparison to reduce timing differences).
-- `403` code `7` — `account is banned`.
-- `200` code `0` — user object + new session cookie; any previous session cookie token is deleted.
+- `401` code `6` — `invalid username or password` (also used for non-existent users; the server performs a dummy bcrypt comparison to reduce timing differences). Each failed password attempt increments the account's failure counter.
+- `403` code `7` — `account is banned`, or `email verification required` when `auth.require_email_verification=true` and the account has an unverified non-empty email.
+- `429` code `8` — rate limit exceeded, or the account is locked due to failed attempts (`too many failed login attempts, try again later`); `Retry-After` is set in seconds. Reaching `auth.max_login_attempts` locks the account for `auth.lockout_duration_minutes`; counters and lockout timestamp are stored in the database.
+- `200` code `0` — user object + new session cookie; any previous session cookie token is deleted, and failed-attempt/lockout state is cleared.
 
 ### `POST /api/auth/logout`
 
@@ -244,6 +287,97 @@ Requires a valid session (`RequireAuth`).
 
 - `200` — current user object.
 - `401` — `login required`.
+
+### `POST /api/auth/email/verify`
+
+Verify an email address using the token from the verification email link (`/?verify_email=<token>`).
+
+**Request**
+
+```json
+{ "token": "..." }
+```
+
+- `400` code `3` — `token is required` or `invalid or expired verification token`.
+- `403` code `7` — account is banned.
+- `200` code `0` — marks `email_verified=true`, deletes all of the user's verification tokens, and returns the updated user object. Tokens are single-use; reusing one returns `400`.
+- Rate limited by the email limiter.
+
+### `POST /api/auth/email/resend`
+
+Resend a verification email for an unverified address. Works both while signed in and unauthenticated.
+
+**Request (required only when not signed in)**
+
+```json
+{ "email": "demo@example.com" }
+```
+
+- **Signed in:** uses the current user's stored email. Errors: `400` code `3` (`email is not set`, `email already verified`), `503` code `5` (`email service is not configured`), `500` on send failure.
+- **Not signed in:** validates the email format (`400` on invalid), then always returns `200` with a generic message (`if an unverified account exists, a verification email has been sent`). If an active unverified account matches, its previous tokens are replaced and a new localized email is sent.
+- Rate limited by the email limiter.
+
+### `POST /api/auth/password/forgot`
+
+Request a password reset email.
+
+**Request**
+
+```json
+{ "email": "demo@example.com" }
+```
+
+- Validates email format (`400` code `3` on invalid).
+- Returns `503` code `5` if SMTP is not configured.
+- Always returns `200` code `0` with `if the email is registered, a password reset email has been sent` to prevent account enumeration. When an active (non-banned) account matches, a reset token (TTL `auth.password_reset_ttl_minutes`, default 60 min) replaces earlier tokens and a localized email with link `/?reset_password=<token>` is sent.
+- Rate limited by the password limiter.
+
+### `POST /api/auth/password/reset`
+
+Complete a password reset.
+
+**Request**
+
+```json
+{ "token": "...", "new_password": "newpassword123" }
+```
+
+- Validates the password policy (`400` code `3`).
+- Consumes the reset token atomically (single-use, expiry checked); invalid/expired/reused tokens return `400` code `3` (`invalid or expired reset token`).
+- On success: updates the bcrypt password hash, clears failed-login attempts and `locked_until`, deletes **all sessions** for the user, deletes remaining reset tokens, and returns `200` code `0`. The client should sign in again with the new password.
+- Rate limited by the password limiter.
+
+### `POST /api/auth/password/change`
+
+Change the current signed-in user's local password. Requires a valid session.
+
+**Request**
+
+```json
+{
+  "current_password": "demo12345",
+  "new_password": "newpassword123"
+}
+```
+
+- `401` code `6` — not signed in, or `invalid current password`.
+- `400` code `3` — missing fields, password policy violation, or `account has no local password` (Keycloak-only account).
+- On success (`200` code `0`, returns updated user): updates the bcrypt hash, clears lockout state, deletes all sessions for the user, and creates a fresh session cookie for the current browser. Other devices are signed out.
+- Rate limited by the password limiter.
+
+### `PUT /api/auth/preferences`
+
+Update the signed-in user's preferred language (used for email notifications and applied to the UI on login). Requires a valid session.
+
+**Request**
+
+```json
+{ "language": "zh-Hant" }
+```
+
+- Language must be one of the 31 supported locale codes (`en`, `zh`, `zh-Hant`, `hi`, `es`, `fr`, `ar`, `pt`, `ru`, `ja`, `de`, `ko`, `vi`, `tr`, `it`, `th`, `pl`, `uk`, `ro`, `nl`, `hu`, `id`, `ms`, `sv`, `cs`, `bn`, `ta`, `fa`, `ur`, `el`, `he`); unsupported values return `400` code `3`.
+- Returns `200` code `0` with the updated user object.
+- Web registration captures the current UI locale; CLI-created users default to `en`.
 
 ---
 
@@ -281,7 +415,7 @@ Outcomes:
 - **Login request** (`state.user_id` empty):
   - Existing `keycloak_subject` match → checks ban status, creates session, redirects `/`.
   - Matching unlinked local account with a password → creates a `pending_keycloak_links` record (10 minutes), sets `tinyurl_kc_pending` cookie, redirects `/?keycloak_bind=1`.
-  - No match → provisions a local user for the subject, creates session, redirects `/`.
+  - No match → provisions a local user for the subject (email and `email_verified` from userinfo when available and unique; `locale` mapped to the stored language with `en` fallback), creates session, redirects `/`.
 
 Common errors: `400` code `3` (`invalid state`), `401`/`403`/`409`, `500` code `5`/`4` for provider, configuration, or database failures.
 
@@ -428,6 +562,32 @@ curl -b cookies.txt http://localhost:8080/api/urls
 curl -b cookies.txt -X PUT http://localhost:8080/api/urls/<code> \
   -H 'Content-Type: application/json' \
   -d '{"original_url":"https://example.org"}'
+
+# Request a password reset / reset password
+curl -X POST http://localhost:8080/api/auth/password/forgot \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"demo@example.com"}'
+curl -X POST http://localhost:8080/api/auth/password/reset \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"<token>","new_password":"newpassword123"}'
+
+# Change password while signed in
+curl -b cookies.txt -X POST http://localhost:8080/api/auth/password/change \
+  -H 'Content-Type: application/json' \
+  -d '{"current_password":"demo12345","new_password":"newpassword123"}'
+
+# Verify email / resend verification
+curl -X POST http://localhost:8080/api/auth/email/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"<token>"}'
+curl -X POST http://localhost:8080/api/auth/email/resend \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"demo@example.com"}'
+
+# Update preferred language
+curl -b cookies.txt -X PUT http://localhost:8080/api/auth/preferences \
+  -H 'Content-Type: application/json' \
+  -d '{"language":"zh"}'
 
 # Logout
 curl -b cookies.txt -X POST http://localhost:8080/api/auth/logout
