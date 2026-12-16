@@ -224,7 +224,47 @@ All three backends run `AutoMigrate` for `urls`, `users`, `sessions`, `oidc_stat
 - `auth.keycloak.*` — enables "Sign in with Keycloak" and account linking. When enabled, `issuer` and `client_id` are required; the issuer must serve a discovery document with matching `issuer` and authorization/token/userinfo endpoints. Keycloak's `locale` claim (when supported) seeds the user's preferred language, and `email`/`email_verified` are stored on new provisioned users when unique and valid.
 - `smtp.*` — SMTP delivery for verification and password reset emails. Email features are considered configured only when both `smtp.host` and `smtp.from` are non-empty; `smtp.password` is a secret and must not be committed. The default mode uses STARTTLS when advertised by the server; set `smtp.implicit_tls: true` for implicit TLS (commonly port 465). Verification/reset emails are rendered in the recipient's stored preferred language (`users.language`).
 - `rate_limit.*` — in-memory fixed-window per-IP rate limiting for shorten, login, register, password, and email endpoints. Exceeding a limit returns HTTP `429`, JSON `code: 8`, and `Retry-After`. Limits are per process; see **[Security](Security)** for multi-instance considerations.
-- `server.trusted_proxies` — YAML list of proxy IPs or CIDRs (e.g. `["127.0.0.1"]`) that Gin trusts for `X-Forwarded-For` when deriving the client IP for rate limiting. When empty (default), forwarded headers are not trusted and the connection remote address is used. Configure this when running behind a reverse proxy and make sure the proxy overwrites `X-Forwarded-For`.
+- `server.trusted_proxies` — proxy IPs or CIDRs (e.g. `["127.0.0.1"]`) that Gin trusts for `X-Forwarded-For` when deriving the client IP for rate limiting. Also available as comma-separated env `TU_SERVER_TRUSTED_PROXIES="127.0.0.1,172.18.0.0/16"`. When empty (default), forwarded headers are not trusted and the connection remote address is used. Gin scans `X-Forwarded-For` from right to left and skips trusted hops, returning the first untrusted address. Configure this only for reverse-proxy/ingress addresses and make sure the proxy appends or overwrites `X-Forwarded-For` with the real client; never use `0.0.0.0/0`. Invalid CIDRs log a warning and forwarded-header trust is disabled.
+
+#### `server.trusted_proxies` in Docker and Kubernetes
+
+**Docker / Docker Compose**
+
+- Directly published container (`docker run -p 8080:8080`, no reverse proxy): leave `trusted_proxies: []`. Clients could spoof `X-Forwarded-For`, so forwarded headers must not be trusted. Note that Docker Desktop/NAT may present the gateway IP for all clients (e.g. `192.168.65.x` or `172.17.0.1`), so per-IP rate limiting works best behind a reverse-proxy container.
+- Compose with an Nginx/Caddy/Traefik container on the same network: TinyURL sees the proxy container's IP. Find the network CIDR:
+
+```bash
+docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Subnet}}'
+```
+
+```yaml
+server:
+  trusted_proxies:
+    - 172.18.0.0/16   # replace with the actual compose network subnet
+```
+
+For tighter trust, assign the proxy a static IP on a dedicated network and trust only that address, e.g. `172.28.0.10/32`. Do not trust a bridge network shared with untrusted containers if TinyURL is also directly reachable.
+
+**Kubernetes**
+
+With an ingress controller in front (ingress-nginx, Traefik, etc.), TinyURL normally sees the ingress controller pod IP as `RemoteAddr`. Trust the smallest CIDR covering those pod IPs:
+
+```bash
+kubectl get pods -n ingress-nginx -o wide
+kubectl get pods -n ingress-nginx -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}'
+```
+
+```yaml
+server:
+  trusted_proxies:
+    - 10.244.0.0/16   # example kubeadm/Flannel/kind pod CIDR; use your cluster's actual pod CIDR
+```
+
+Typical pod CIDRs: kubeadm with Flannel/Calico `10.244.0.0/16`, k3s `10.42.0.0/16`, kind `10.244.0.0/16`; EKS with VPC CNI uses VPC subnet IPs (e.g. `10.0.0.0/16` or the relevant subnet CIDR); GKE uses per-node pod CIDRs. Use `kubectl get pods -o wide` and your CNI configuration to confirm. Or set `TU_SERVER_TRUSTED_PROXIES=10.244.0.0/16` in the Deployment env.
+
+- If ingress runs with `hostNetwork: true`, requests may arrive from node IPs — trust the node/internal CIDR instead.
+- With a service-mesh sidecar (Istio/Envoy), requests may arrive from loopback/pod addresses; verify the effective client IP and include `127.0.0.1/32`, `::1/128`, or the pod CIDR only as needed.
+- When TinyURL is exposed directly via a Service/LoadBalancer without an ingress proxy, leave `trusted_proxies` empty and rely on `RemoteAddr` (or configure a proxy that sets `X-Forwarded-For`).
 - `server.public_url` — optional public origin used to build email links (`<public_url>/?verify_email=...`, `<public_url>/?reset_password=...`). When empty, links use the scheme detected from TLS / `X-Forwarded-Proto` and the request `Host` header.
 
 ### Page and filing settings

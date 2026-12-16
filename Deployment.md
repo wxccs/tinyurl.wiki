@@ -136,7 +136,7 @@ Terminate TLS at a reverse proxy and forward both the original host and protocol
 - set `Secure` on session and OIDC cookies;
 - derive the Keycloak callback URL when `auth.keycloak.redirect_url` is empty.
 
-> **Rate limiting behind a proxy:** TinyURL's built-in rate limiter uses the client IP from Gin. By default, forwarded headers are not trusted. Add your proxy addresses to `server.trusted_proxies` in `config.yaml` (for example `trusted_proxies: ["127.0.0.1"]`) and ensure the proxy sets/overwrites `X-Forwarded-For` with the real client address (Nginx `$proxy_add_x_forwarded_for` appends it, `$remote_addr` replaces it). If you use a CDN in front of Nginx, configure Nginx's real-IP module so the rightmost untrusted address is the client.
+> **Rate limiting behind a proxy:** TinyURL's built-in rate limiter uses the client IP from Gin. By default, forwarded headers are not trusted. Add your proxy addresses to `server.trusted_proxies` in `config.yaml` (for example `trusted_proxies: ["127.0.0.1"]`) or `TU_SERVER_TRUSTED_PROXIES=127.0.0.1,172.18.0.0/16`, and ensure the proxy sets/overwrites `X-Forwarded-For` with the real client address (Nginx `$proxy_add_x_forwarded_for` appends it, `$remote_addr` replaces it; Gin scans from right to left and skips trusted hops). Docker Compose: use the proxy container IP or compose network subnet (e.g. `172.18.0.0/16`). Kubernetes: use the ingress-controller pod IP CIDR (e.g. `10.244.0.0/16`), or node IP CIDR if ingress uses `hostNetwork`; see the Docker/Kubernetes examples in **[Configuration](Configuration)**. If you use a CDN in front of Nginx, configure Nginx's real-IP module so the rightmost untrusted address is the client.
 
 ### Nginx
 
